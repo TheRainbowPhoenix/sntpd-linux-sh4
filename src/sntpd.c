@@ -30,6 +30,7 @@
 #include <getopt.h>
 #include <resolv.h>
 #include <signal.h>
+#include <poll.h>
 #include <netdb.h>		/* getaddrinfo -> gethostbyname */
 #include <time.h>
 #ifdef PRECISION_SIOCGSTAMP
@@ -97,13 +98,13 @@ static void set_time(struct ntptime *new)
 	/* it would be even better to subtract half the slop */
 	tv_set.tv_sec = new->coarse - JAN_1970;
 	/* divide xmttime.fine by 4294.967296 */
-	tv_set.tv_nsec = USEC(new->fine) * 1000;
+	tv_set.tv_nsec = (long)(((uint64_t)new->fine * 1000000000ULL) >> 32);
 	if (clock_settime(CLOCK_REALTIME, &tv_set) < 0) {
 		ERR(errno, "Failed clock_settime()");
 		exit(1);
 	}
 
-	DBG("Set time to %lu.%.9lu", tv_set.tv_sec, tv_set.tv_nsec);
+	DBG("Set time to %lld.%.9ld", (long long)tv_set.tv_sec, tv_set.tv_nsec);
 }
 
 void ntpc_gettime(struct ntptime *nt)
@@ -1538,6 +1539,82 @@ static const char *progname(const char *arg0)
 	return nm;
 }
 
+/* A bounded, low-memory one-shot client for file-backed embedded
+ * applications. Reuse the existing peer parser, connected UDP transport,
+ * NTP request and sanity checks, without the daemon's phase-lock loop.
+ * CLOCK_MONOTONIC is not affected when the wall clock is stepped.
+ */
+static int64_t monotonic_ms(void)
+{
+	struct timespec t;
+	if (clock_gettime(CLOCK_MONOTONIC, &t))
+		return -1;
+	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int once(const char *server, int query)
+{
+	struct ntp_control ntpc = {0};
+	struct ntptime sent, stamp;
+	uint32_t buf[325];
+	int64_t start, now;
+	int fd, rc = 1;
+
+	log_init(0, LOG_INFO);
+	if (peer_add(server))
+		return 1;
+	fd = setup_socket(&ntpc);
+	if (fd < 0)
+		return 1;
+	alarm(0);
+	start = monotonic_ms();
+	if (start < 0 || send_packet(fd, &sent) != 48)
+		goto done;
+	for (;;) {
+		struct pollfd p = {fd, POLLIN, 0};
+		ssize_t n;
+		uint32_t header;
+		const char *why;
+		now = monotonic_ms();
+		if (now < 0 || now - start >= RESPONSE_TIMEOUT * 1000)
+			break;
+		int ready = poll(&p, 1, (int)(RESPONSE_TIMEOUT * 1000 - (now - start)));
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready <= 0 || !(p.revents & POLLIN))
+			break;
+		n = recv(fd, buf, sizeof(buf), 0);
+		if (n < 48 || n == sizeof(buf))
+			continue;
+		header = ntohl(buf[0]);
+		why = packet_check(buf, ntohl(buf[6]) != sent.coarse ||
+				   ntohl(buf[7]) != sent.fine);
+		/* Do not step from a KoD, invalid stratum, or zero receive timestamp. */
+		if (why || ((header >> 16) & 255) == 0 ||
+		    ((header >> 16) & 255) > 15 || !(buf[8] || buf[9])) {
+			WARN("Rejected one-shot response: %s", why ? why : "stratum/receive timestamp");
+			continue;
+		}
+		stamp.coarse = ntohl(buf[10]);
+		stamp.fine = ntohl(buf[11]);
+		/* Same simple transmit-time step as ntpclient -s. No frequency
+		 * discipline, and no claim of sub-RTT accuracy. */
+		if (!query)
+			set_time(&stamp);
+		LOG("SNTP %s: %s stratum %u epoch %llu",
+		    query ? "QUERY OK" : "SYNC OK", server,
+		    (header >> 16) & 255,
+		    (unsigned long long)(uint32_t)(stamp.coarse - JAN_1970));
+		rc = 0;
+		break;
+	}
+done:
+	if (rc)
+		ERR(0, "SNTP failed: no valid response from %s", server);
+	close(fd);
+	return rc;
+}
+
 int main(int argc, char *argv[])
 {
 	struct ntp_control ntpc;
@@ -1545,6 +1622,13 @@ int main(int argc, char *argv[])
 
 	/* sntpd is a multicall binary, how are we called? */
 	prognm = progname(argv[0]);
+	if (argc > 1 && (!strcmp(argv[1], "--once") || !strcmp(argv[1], "--query"))) {
+		if (argc != 3) {
+			fprintf(stderr, "Usage: %s --once|--query SERVER[:PORT]\n", prognm);
+			return 2;
+		}
+		return once(argv[2], !strcmp(argv[1], "--query"));
+	}
 
 	/* Compat ntpclient */
 	if (!strcmp(prognm, "ntpclient"))

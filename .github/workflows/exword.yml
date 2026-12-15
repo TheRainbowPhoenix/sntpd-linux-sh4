@@ -1,0 +1,50 @@
+name: Ex-word Linux SNTP external application
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          autoreconf -fi
+          ./configure --disable-siocgstamp --without-systemd
+          make -j"$(nproc)"
+          python3 test/once.py src/sntpd
+  sh4aeb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/exword-DP5-6-linux
+          ref: ee26eaa46e8303dea9f336b7058991b2cdb1a886
+          path: exword
+          persist-credentials: false
+      - name: Install Ubuntu build tools
+        run: |
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends build-essential gawk texinfo help2man bc bison flex rsync cpio unzip file wget patch perl python3 libncurses-dev libssl-dev libelf-dev cmake ninja-build pkg-config xsltproc autoconf automake libtool xz-utils
+      - uses: actions/cache@v4
+        with:
+          path: |
+            exword/build/linux/buildroot-2026.08.2
+            exword/build/linux/out-br/host
+          key: exword-sh4aeb-ubuntu24-${{ hashFiles('exword/third_party/deps.lock','exword/linux/configs/buildroot_dp10_defconfig') }}
+      - name: Build or restore matching SH4A no-FPU musl compiler
+        run: |
+          test -x exword/build/linux/out-br/host/bin/sh4aeb-buildroot-linux-musl-gcc || make -C exword toolchain
+      - run: bash tools/build-exword.sh "$PWD/exword/build/linux/out-br/host/bin/sh4aeb-buildroot-linux-musl-" "$PWD/out-exword"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sntpd-exword-sh4aeb
+          path: |
+            out-exword/SNTPD.BIN
+            out-exword/elf.txt
+            out-exword/COPYING
+            out-exword/SHA256.TXT
