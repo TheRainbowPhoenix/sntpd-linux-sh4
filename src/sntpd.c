@@ -1552,6 +1552,22 @@ static int64_t monotonic_ms(void)
 	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+static int show_clock(const char *label)
+{
+	struct timespec now;
+	struct tm tm;
+	char iso[32];
+	if (clock_gettime(CLOCK_REALTIME, &now) ||
+	    !gmtime_r(&now.tv_sec, &tm) ||
+	    !strftime(iso, sizeof(iso), "%Y-%m-%d %H:%M:%S UTC", &tm)) {
+		ERR(errno, "Failed reading wall clock");
+		return 1;
+	}
+	printf("%s %s\n%s epoch %lld\n", label, iso, label, (long long)now.tv_sec);
+	fflush(stdout);
+	return 0;
+}
+
 static int once(const char *server, int query)
 {
 	struct ntp_control ntpc = {0};
@@ -1599,8 +1615,13 @@ static int once(const char *server, int query)
 		stamp.fine = ntohl(buf[11]);
 		/* Same simple transmit-time step as ntpclient -s. No frequency
 		 * discipline, and no claim of sub-RTT accuracy. */
-		if (!query)
+		if (!query) {
+			if (show_clock("BEFORE"))
+				goto done;
 			set_time(&stamp);
+			if (show_clock("AFTER"))
+				goto done;
+		}
 		LOG("SNTP %s: %s stratum %u epoch %llu",
 		    query ? "QUERY OK" : "SYNC OK", server,
 		    (header >> 16) & 255,
@@ -1622,6 +1643,8 @@ int main(int argc, char *argv[])
 
 	/* sntpd is a multicall binary, how are we called? */
 	prognm = progname(argv[0]);
+	if (argc == 2 && !strcmp(argv[1], "--clock"))
+		return show_clock("CLOCK");
 	if (argc > 1 && (!strcmp(argv[1], "--once") || !strcmp(argv[1], "--query"))) {
 		if (argc != 3) {
 			fprintf(stderr, "Usage: %s --once|--query SERVER[:PORT]\n", prognm);
